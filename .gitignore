@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+env/
+
+# ROS2
+install/
+build/
+log/
+*.bag
+*.mcap
+*.db3
+
+# Data hasil pengujian (log penerbangan, hasil tuning, grafik) - tidak diunggah
+# ke repo ini karena ukurannya besar dan berbentuk data mentah, bukan source code.
+*.ulg
+*.csv
+*.xlsx
+*.png
+*.jpg
+*.jpeg
+
+# Dokumen tesis (disimpan terpisah, bukan bagian dari source code)
+*.docx
+*.pdf
+
+# OS / editor
+.DS_Store
+.vscode/
+.idea/
+*.swp

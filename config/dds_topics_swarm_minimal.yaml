@@ -1,0 +1,53 @@
+#####
+# dds_topics.yaml MINIMAL untuk swarm leader-follower.
+#
+# Hanya berisi 7 topik yang benar-benar dipakai script (master trajektori +
+# swarm_follower). Membuang ~20 publikasi + ~25 subscription default (a.l.
+# sensor_combined, vehicle_odometry, vehicle_gps_position, battery, dll) yang
+# menyita bandwidth WiFi/DDS -> mengurangi "gap" aliran offboard ke FC.
+#
+# CARA PAKAI (di kedua Pixhawk):
+#   1) Backup asli:
+#        cp src/modules/uxrce_dds_client/dds_topics.yaml \
+#           src/modules/uxrce_dds_client/dds_topics.yaml.bak
+#   2) Timpa dengan file ini (namai kembali jadi dds_topics.yaml).
+#   3) Rebuild + flash:
+#        make px4_fmu-v6c_default
+#        (flash via QGC, atau: make px4_fmu-v6c_default upload)
+#   4) Ulangi untuk Pixhawk kedua (firmware sama).
+#   5) Verifikasi: ros2 topic list -> hanya topik di bawah yang muncul per /px4_X.
+#
+# AMAN: tidak memengaruhi penerbangan (topik tetap ada di dalam PX4), dan tidak
+# memengaruhi QGC (QGC lewat MAVLink TELEM2, bukan DDS). Hanya menghapus akses
+# ROS2 ke topik yang tidak dipakai. Kalau nanti butuh topik lain, tambahkan lagi
+# di sini lalu rebuild.
+#####
+
+publications:
+
+  # FC -> laptop : dibaca oleh master script & follower
+  - topic: /fmu/out/vehicle_local_position
+    type: px4_msgs::msg::VehicleLocalPosition
+
+  - topic: /fmu/out/vehicle_status
+    type: px4_msgs::msg::VehicleStatus
+
+  - topic: /fmu/out/vehicle_attitude
+    type: px4_msgs::msg::VehicleAttitude
+
+  - topic: /fmu/out/vehicle_command_ack
+    type: px4_msgs::msg::VehicleCommandAck
+
+subscriptions:
+
+  # laptop -> FC : ditulis oleh master script & follower
+  - topic: /fmu/in/offboard_control_mode
+    type: px4_msgs::msg::OffboardControlMode
+
+  - topic: /fmu/in/trajectory_setpoint
+    type: px4_msgs::msg::TrajectorySetpoint
+
+  - topic: /fmu/in/vehicle_command
+    type: px4_msgs::msg::VehicleCommand
+
+subscriptions_multi:

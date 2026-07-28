@@ -1,0 +1,10 @@
+# Python packages (di luar paket ROS2 bawaan)
+numpy
+scipy
+matplotlib
+pandas
+
+# Catatan:
+# - rclpy, rosbag2_py, px4_msgs, geometry_msgs, nav_msgs, std_msgs berasal dari
+#   instalasi ROS2 (Jazzy) dan workspace px4_msgs, bukan dari pip.
+# - Lihat README.md bagian "Kebutuhan Sistem" untuk instalasi ROS2 dan px4_msgs.

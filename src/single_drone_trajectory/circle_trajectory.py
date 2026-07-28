@@ -1,0 +1,380 @@
+import rclpy
+from rclpy.node import Node
+from px4_msgs.msg import (OffboardControlMode, TrajectorySetpoint,
+                           VehicleCommand, VehicleLocalPosition)
+import math
+from enum import Enum, auto
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
+
+from geometry_msgs.msg import PoseStamped
+from nav_msgs.msg import Path
+
+class FlightState(Enum):
+    INIT          = auto()
+    TAKEOFF_UP    = auto()   # ← BARU: naik lurus ke (0, 0, altitude)
+    TAKEOFF_MOVE  = auto()   # ← BARU: geser horizontal ke entry point
+    CIRCLE        = auto()
+    RETURN        = auto()
+    LANDING       = auto()
+    DONE          = auto()
+
+
+class CircleTrajectoryNode(Node):
+    CIRCLE_RADIUS    = 2.5
+    CIRCLE_ALT       = -3.0
+    CIRCLE_SPEED     = 1.5
+    CIRCLE_LAPS      = 1
+
+    POS_XY_THRESHOLD = 0.10
+    POS_Z_THRESHOLD  = 0.15
+    VEL_THRESHOLD    = 0.08
+    HOVER_TICKS      = 20
+
+    FIXED_YAW        = 0.0
+
+    def __init__(self):
+        super().__init__('circle_trajectory_node')
+
+        self.offboard_pub = self.create_publisher(
+            OffboardControlMode, '/fmu/in/offboard_control_mode', 10)
+        self.setpoint_pub = self.create_publisher(
+            TrajectorySetpoint, '/fmu/in/trajectory_setpoint', 10)
+        self.cmd_pub = self.create_publisher(
+            VehicleCommand, '/fmu/in/vehicle_command', 10)
+
+        qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1
+        )
+        self.create_subscription(
+            VehicleLocalPosition,
+            '/fmu/out/vehicle_local_position_v1',
+            self.position_callback,
+            qos
+        )
+
+        self.pos_x = 0.0
+        self.pos_y = 0.0
+        self.pos_z = 0.0
+        self.vel_x = 0.0
+        self.vel_y = 0.0
+        self.vel_z = 0.0
+
+        self.init_counter  = 0
+        self.hover_counter = 0
+        self.state = FlightState.INIT
+
+        self.dt          = 0.1
+        self.omega       = self.CIRCLE_SPEED / self.CIRCLE_RADIUS
+        self.theta       = 0.0
+        self.total_angle = self.CIRCLE_LAPS * 2 * math.pi
+
+        self.entry_x = self.CIRCLE_RADIUS
+        self.entry_y = 0.0
+
+        circumference = 2 * math.pi * self.CIRCLE_RADIUS
+        duration_est  = circumference * self.CIRCLE_LAPS / self.CIRCLE_SPEED
+        self.get_logger().info('='*50)
+        self.get_logger().info('CIRCLE TRAJECTORY — Fixed Heading')
+        self.get_logger().info(f'  Radius       : {self.CIRCLE_RADIUS} m')
+        self.get_logger().info(f'  Diameter     : {self.CIRCLE_RADIUS*2} m')
+        self.get_logger().info(f'  Altitude     : {abs(self.CIRCLE_ALT)} m')
+        self.get_logger().info(f'  Speed        : {self.CIRCLE_SPEED} m/s')
+        self.get_logger().info(f'  Laps         : {self.CIRCLE_LAPS}x')
+        self.get_logger().info(f'  Est. Duration: {duration_est:.1f} s')
+        self.get_logger().info(f'  Yaw          : FIXED {math.degrees(self.FIXED_YAW):.0f}°')
+        self.get_logger().info('='*50)
+
+        self.timer = self.create_timer(self.dt, self.timer_callback)
+
+        # Foxglove
+        self.pose_pub  = self.create_publisher(PoseStamped, '/drone/pose_3d', 10)
+        self.path_pub  = self.create_publisher(Path, '/drone/trajectory_path', 10)
+        self.path_msg  = Path()
+        self.target_path_pub = self.create_publisher(Path, '/drone/target_path', 10)
+        self.target_path_msg = Path()
+
+    # =========================================================================
+    # Callback
+    # =========================================================================
+    def position_callback(self, msg):
+        self.pos_x = msg.x
+        self.pos_y = msg.y
+        self.pos_z = msg.z
+        self.vel_x = msg.vx
+        self.vel_y = msg.vy
+        self.vel_z = msg.vz
+
+        pose_msg = PoseStamped()
+        pose_msg.header.stamp    = self.get_clock().now().to_msg()
+        pose_msg.header.frame_id = 'map'
+        pose_msg.pose.position.x = float(self.pos_x)
+        pose_msg.pose.position.y = float(self.pos_y)
+        pose_msg.pose.position.z = float(-self.pos_z)
+        self.pose_pub.publish(pose_msg)
+
+        self.path_msg.header = pose_msg.header
+        self.path_msg.poses.append(pose_msg)
+        if len(self.path_msg.poses) > 50000:
+            self.path_msg.poses.pop(0)
+        self.path_pub.publish(self.path_msg)
+
+    # =========================================================================
+    # Perintah PX4
+    # =========================================================================
+    def arm(self):
+        self._send_cmd(VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, param1=1.0)
+        self.get_logger().info('>>> ARM')
+
+    def disarm(self):
+        self._send_cmd(VehicleCommand.VEHICLE_CMD_COMPONENT_ARM_DISARM, param1=0.0)
+        self.get_logger().info('>>> DISARM')
+
+    def engage_offboard(self):
+        self._send_cmd(VehicleCommand.VEHICLE_CMD_DO_SET_MODE, param1=1.0, param2=6.0)
+        self.get_logger().info('>>> OFFBOARD MODE')
+
+    def land(self):
+        self._send_cmd(VehicleCommand.VEHICLE_CMD_NAV_LAND)
+        self.get_logger().info('>>> LAND')
+
+    def _send_cmd(self, command, **params):
+        msg = VehicleCommand()
+        msg.command          = command
+        msg.param1           = params.get('param1', 0.0)
+        msg.param2           = params.get('param2', 0.0)
+        msg.target_system    = 1
+        msg.target_component = 1
+        msg.source_system    = 1
+        msg.source_component = 1
+        msg.from_external    = True
+        msg.timestamp        = int(self.get_clock().now().nanoseconds / 1000)
+        self.cmd_pub.publish(msg)
+
+    def _pub_offboard_ctrl(self):
+        msg = OffboardControlMode()
+        msg.position  = True
+        msg.timestamp = int(self.get_clock().now().nanoseconds / 1000)
+        self.offboard_pub.publish(msg)
+
+    # =========================================================================
+    # Setpoint statis + Foxglove target trail
+    # =========================================================================
+    def _pub_setpoint_static(self, tx, ty, tz):
+        msg = TrajectorySetpoint()
+        msg.position = [tx, ty, tz]
+        msg.yaw      = self.FIXED_YAW
+
+        dist_xy = self._dist_xy(tx, ty)
+        if dist_xy > 1.0:
+            scale        = 1.5 / dist_xy
+            msg.velocity = [
+                (tx - self.pos_x) * scale,
+                (ty - self.pos_y) * scale,
+                (tz - self.pos_z) * 0.5
+            ]
+        else:
+            msg.velocity = [0.0, 0.0, 0.0]
+
+        msg.timestamp = int(self.get_clock().now().nanoseconds / 1000)
+        self.setpoint_pub.publish(msg)
+
+        target_pose = PoseStamped()
+        target_pose.header.stamp    = self.get_clock().now().to_msg()
+        target_pose.header.frame_id = 'map'
+        target_pose.pose.position.x = float(tx)
+        target_pose.pose.position.y = float(ty)
+        target_pose.pose.position.z = float(-tz)
+        self.target_path_msg.header = target_pose.header
+        self.target_path_msg.poses.append(target_pose)
+        if len(self.target_path_msg.poses) > 50000:
+            self.target_path_msg.poses.pop(0)
+        self.target_path_pub.publish(self.target_path_msg)
+
+    # =========================================================================
+    # Setpoint lingkaran + Foxglove target trail
+    # =========================================================================
+    def _pub_setpoint_circle(self, theta):
+        cx, cy = 0.0, 0.0
+
+        tx = cx + self.CIRCLE_RADIUS * math.cos(theta)
+        ty = cy + self.CIRCLE_RADIUS * math.sin(theta)
+        tz = self.CIRCLE_ALT
+
+        vx = -self.CIRCLE_RADIUS * self.omega * math.sin(theta)
+        vy =  self.CIRCLE_RADIUS * self.omega * math.cos(theta)
+
+        msg = TrajectorySetpoint()
+        msg.position  = [tx, ty, tz]
+        msg.velocity  = [vx, vy, 0.0]
+        msg.yaw       = self.FIXED_YAW
+        msg.timestamp = int(self.get_clock().now().nanoseconds / 1000)
+        self.setpoint_pub.publish(msg)
+
+        target_pose = PoseStamped()
+        target_pose.header.stamp    = self.get_clock().now().to_msg()
+        target_pose.header.frame_id = 'map'
+        target_pose.pose.position.x = float(tx)
+        target_pose.pose.position.y = float(ty)
+        target_pose.pose.position.z = float(-tz)
+        self.target_path_msg.header = target_pose.header
+        self.target_path_msg.poses.append(target_pose)
+        if len(self.target_path_msg.poses) > 50000:
+            self.target_path_msg.poses.pop(0)
+        self.target_path_pub.publish(self.target_path_msg)
+
+        return tx, ty
+
+    # =========================================================================
+    # Helper
+    # =========================================================================
+    def _dist_xy(self, tx, ty):
+        return math.sqrt((self.pos_x - tx)**2 + (self.pos_y - ty)**2)
+
+    def _is_static_reached(self, tx, ty, tz):
+        dxy = self._dist_xy(tx, ty)
+        dz  = abs(self.pos_z - tz)
+        vxy = math.sqrt(self.vel_x**2 + self.vel_y**2)
+        return (dxy < self.POS_XY_THRESHOLD and
+                dz  < self.POS_Z_THRESHOLD  and
+                vxy < self.VEL_THRESHOLD)
+
+    # =========================================================================
+    # State Machine
+    #
+    #  INIT → TAKEOFF_UP → TAKEOFF_MOVE → CIRCLE → RETURN → LANDING → DONE
+    # =========================================================================
+    def timer_callback(self):
+        if self.state == FlightState.DONE:
+            return
+
+        self._pub_offboard_ctrl()
+
+        # -----------------------------------------------------------------
+        # INIT — sinkronisasi offboard sebelum arm
+        # Setpoint dikirim ke (0, 0, altitude) agar PX4 tidak reject
+        # -----------------------------------------------------------------
+        if self.state == FlightState.INIT:
+            self._pub_setpoint_static(0.0, 0.0, self.CIRCLE_ALT)
+            self.init_counter += 1
+            if self.init_counter == 10:
+                self.engage_offboard()
+                self.arm()
+            if self.init_counter >= 15:
+                self.get_logger().info(
+                    f'=== TAKEOFF_UP: naik lurus ke {abs(self.CIRCLE_ALT)}m ==='
+                )
+                self.state = FlightState.TAKEOFF_UP  # ← arahkan ke TAKEOFF_UP
+
+        # -----------------------------------------------------------------
+        # TAKEOFF_UP — naik lurus ke (0, 0, CIRCLE_ALT)
+        # TIDAK ADA pergerakan horizontal sama sekali di fase ini
+        # -----------------------------------------------------------------
+        elif self.state == FlightState.TAKEOFF_UP:
+            self._pub_setpoint_static(0.0, 0.0, self.CIRCLE_ALT)
+
+            if self._is_static_reached(0.0, 0.0, self.CIRCLE_ALT):
+                self.hover_counter += 1
+                if self.hover_counter >= self.HOVER_TICKS:
+                    self.get_logger().info(
+                        f'=== Ketinggian {abs(self.CIRCLE_ALT)}m tercapai. '
+                        f'TAKEOFF_MOVE ke entry point '
+                        f'({self.entry_x:.1f}, {self.entry_y:.1f}) ==='
+                    )
+                    self.hover_counter = 0
+                    self.state = FlightState.TAKEOFF_MOVE
+            else:
+                self.hover_counter = 0
+                self.get_logger().info(
+                    f'[TAKEOFF_UP] dZ={abs(self.pos_z - self.CIRCLE_ALT):.3f}m',
+                    throttle_duration_sec=1.0
+                )
+
+        # -----------------------------------------------------------------
+        # TAKEOFF_MOVE — sudah di ketinggian target, geser horizontal
+        # ke entry point (CIRCLE_RADIUS, 0) tanpa naik/turun lagi
+        # -----------------------------------------------------------------
+        elif self.state == FlightState.TAKEOFF_MOVE:
+            self._pub_setpoint_static(self.entry_x, self.entry_y, self.CIRCLE_ALT)
+
+            if self._is_static_reached(self.entry_x, self.entry_y, self.CIRCLE_ALT):
+                self.hover_counter += 1
+                if self.hover_counter >= self.HOVER_TICKS:
+                    self.get_logger().info(
+                        f'=== Entry point ({self.entry_x:.1f}, {self.entry_y:.1f}) '
+                        f'tercapai. Mulai CIRCLE ==='
+                    )
+                    self.theta        = 0.0
+                    self.hover_counter = 0
+                    self.state        = FlightState.CIRCLE
+            else:
+                self.hover_counter = 0
+                self.get_logger().info(
+                    f'[TAKEOFF_MOVE] dXY={self._dist_xy(self.entry_x, self.entry_y):.3f}m',
+                    throttle_duration_sec=1.0
+                )
+
+        # -----------------------------------------------------------------
+        # CIRCLE — terbang melingkar
+        # -----------------------------------------------------------------
+        elif self.state == FlightState.CIRCLE:
+            tx, ty = self._pub_setpoint_circle(self.theta)
+            self.theta += self.omega * self.dt
+
+            progress_deg = math.degrees(self.theta)
+            total_deg    = math.degrees(self.total_angle)
+            self.get_logger().info(
+                f'[CIRCLE] θ={progress_deg:.1f}° / {total_deg:.0f}°  '
+                f'target=({tx:.2f}, {ty:.2f})  '
+                f'pos=({self.pos_x:.2f}, {self.pos_y:.2f})',
+                throttle_duration_sec=1.0
+            )
+
+            if self.theta >= self.total_angle:
+                self.get_logger().info(
+                    f'=== {self.CIRCLE_LAPS} putaran selesai. Kembali ke origin ==='
+                )
+                self.hover_counter = 0
+                self.state = FlightState.RETURN
+
+        # -----------------------------------------------------------------
+        # RETURN — kembali ke (0, 0, CIRCLE_ALT)
+        # -----------------------------------------------------------------
+        elif self.state == FlightState.RETURN:
+            self._pub_setpoint_static(0.0, 0.0, self.CIRCLE_ALT)
+
+            if self._is_static_reached(0.0, 0.0, self.CIRCLE_ALT):
+                self.hover_counter += 1
+                if self.hover_counter >= self.HOVER_TICKS:
+                    self.get_logger().info('=== Origin tercapai. LANDING ===')
+                    self.state = FlightState.LANDING
+            else:
+                self.hover_counter = 0
+                self.get_logger().info(
+                    f'[RETURN] dXY={self._dist_xy(0.0, 0.0):.3f}m',
+                    throttle_duration_sec=1.0
+                )
+
+        # -----------------------------------------------------------------
+        # LANDING
+        # -----------------------------------------------------------------
+        elif self.state == FlightState.LANDING:
+            self.land()
+            if self.pos_z > -0.15:
+                self.disarm()
+                self.get_logger().info('✓ MISI SELESAI.')
+                self.state = FlightState.DONE
+                rclpy.shutdown()
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    node = CircleTrajectoryNode()
+    rclpy.spin(node)
+    node.destroy_node()
+    rclpy.shutdown()
+
+if __name__ == '__main__':
+    main()
